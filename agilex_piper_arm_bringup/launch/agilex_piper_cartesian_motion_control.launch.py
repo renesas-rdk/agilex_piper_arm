@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+# *********************************************************************************************************************
+# Copyright [2026] Renesas Electronics Corporation and/or its licensors. All Rights Reserved.
+#
+# The contents of this file (the "contents") are proprietary and confidential to Renesas Electronics Corporation
+# and/or its licensors ("Renesas") and subject to statutory and contractual protections.
+#
+# Unless otherwise expressly agreed in writing between Renesas and you: 1) you may not use, copy, modify, distribute,
+# display, or perform the contents; 2) you may not use any name or mark of Renesas for advertising or publicity
+# purposes or in connection with your use of the contents; 3) RENESAS MAKES NO WARRANTY OR REPRESENTATIONS ABOUT THE
+# SUITABILITY OF THE CONTENTS FOR ANY PURPOSE; THE CONTENTS ARE PROVIDED "AS IS" WITHOUT ANY EXPRESS OR IMPLIED
+# WARRANTY, INCLUDING THE IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND
+# NON-INFRINGEMENT; AND 4) RENESAS SHALL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL, OR CONSEQUENTIAL DAMAGES,
+# INCLUDING DAMAGES RESULTING FROM LOSS OF USE, DATA, OR PROJECTS, WHETHER IN AN ACTION OF CONTRACT OR TORT, ARISING
+# OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE CONTENTS. Third-party contents included in this file may
+# be subject to different terms.
+# *********************************************************************************************************************
+
+"""
+Launch file for Agilex Piper arm with Cartesian motion control.
+
+This launch file starts:
+- ros2_control_node: Main controller manager for hardware interface
+- robot_state_publisher: Publishes TF transforms from URDF
+- joint_state_broadcaster: Publishes joint states from hardware
+- cartesian_motion_controller: Provides Cartesian space motion control
+- gripper_controller: (Optional) Provides gripper action interface when end_effector=gripper
+- gpio_controller: Provides extended arm features (administrative control, pose feedback, status monitoring)
+- foxglove_bridge: WebSocket bridge for Foxglove Studio visualization
+
+Parameters:
+  can_interface (string, default='can2'):
+    CAN interface name for hardware communication (e.g., 'can0', 'can1', 'can2').
+    Only relevant when use_mock_hardware=false.
+
+  use_mock_hardware (bool, default='false'):
+    Enable mock hardware simulation for testing without physical robot.
+    Set to 'true' for safe testing and development.
+
+  end_effector (string, default='gripper'):
+    Which tool to mount on the arm flange. This is a single selection, so gripper and probe
+    can never be enabled at the same time. Exactly one of:
+      'gripper' - parallel gripper (agilex_piper_arm_wi_gripper.urdf.xacro) plus the gripper
+                  controller and action adapter (/gripper_cmd, /gripper_command).
+      'probe'   - passive probe tool (agilex_piper_arm_wi_probe.urdf.xacro); no extra controller.
+      'none'    - bare arm (agilex_piper_arm.urdf.xacro); no tool mounted.
+
+  speed (int, default='50'):
+    Speed percentage for arm movement (1-100).
+    Controls the maximum velocity and acceleration limits.
+
+Usage:
+  # For physical robot with CAN interface (with gripper):
+  ros2 launch agilex_piper_arm_bringup agilex_piper_cartesian_motion_control.launch.py
+  ros2 launch agilex_piper_arm_bringup agilex_piper_cartesian_motion_control.launch.py can_interface:=can1
+
+  # For arm-only configuration (no tool):
+  ros2 launch agilex_piper_arm_bringup agilex_piper_cartesian_motion_control.launch.py end_effector:=none
+
+  # For the probe tool instead of the gripper:
+  ros2 launch agilex_piper_arm_bringup agilex_piper_cartesian_motion_control.launch.py end_effector:=probe
+
+  # For SIMULATION/TESTING without physical robot (RECOMMENDED for testing):
+  ros2 launch agilex_piper_arm_bringup agilex_piper_cartesian_motion_control.launch.py use_mock_hardware:=true
+
+  Then connect Foxglove Studio to ws://<foxglove_bridge_ip>:8765
+
+Test Cartesian motion commands in another terminal with:
+  ros2 topic pub --once /agilex_piper_cartesian_motion_controller/target_frame geometry_msgs/msg/PoseStamped "{
+    header: {frame_id: 'base_link'},
+    pose: {
+      position: {x: 0.2, y: 0.0, z: 0.2},
+      orientation: {x: 0.0, y: 1.0, z: 0.0, w: 0.0}
+    }
+  }"
+
+Test gripper commands (when end_effector=gripper):
+  # Use standard gripper action interface (position = total opening width):
+  ros2 action send_goal /gripper_cmd \
+    control_msgs/action/ParallelGripperCommand "{command: {position: [0.05], effort: [10.0]}}"
+
+Test extended arm features with GPIO controller:
+  # Enable arm functionality
+  ros2 topic pub --once /agilex_piper_gpio_controller/commands
+    control_msgs/msg/DynamicInterfaceGroupValues
+    "{interface_groups: ['arm_admin'], interface_values: [{interface_names: ['enable_arm'], values: [1.0]}]}"
+
+  # Switch to built-in Cartesian mode for comparison
+  ros2 topic pub --once /agilex_piper_gpio_controller/commands
+    control_msgs/msg/DynamicInterfaceGroupValues
+    "{interface_groups: ['arm_motion_mode'], interface_values: [{interface_names: ['mode'], values: [0.0]}]}"
+
+  # Monitor pose feedback during Cartesian motion
+  ros2 topic echo /agilex_piper_gpio_controller/gpio_states
+
+Or you can publish from foxglove studio's built-in publisher panel.
+
+Observe the arm moving in foxglove studio.
+
+NOTE: Use 'use_mock_hardware:=true' for safe testing without physical hardware!
+"""
+
+import os
+from typing import List
+
+import xacro
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.launch_description_sources import FrontendLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def launch_setup(context, *args, **kwargs) -> List[Node]:
+    """Setup function to evaluate launch configurations at runtime."""
+    # Get launch configurations
+    can_interface_value = LaunchConfiguration('can_interface').perform(context)
+    use_mock_hardware_value = LaunchConfiguration('use_mock_hardware').perform(context)
+    end_effector_value = LaunchConfiguration('end_effector').perform(context).strip().lower()
+    speed_value = LaunchConfiguration('speed').perform(context)
+
+    # Resolve which tool to mount. 'end_effector' is the single, authoritative selector
+    # (gripper / probe / none), so the gripper and the probe can never be enabled together.
+    valid_end_effectors = ('none', 'gripper', 'probe')
+    if end_effector_value not in valid_end_effectors:
+        raise RuntimeError(
+            f"Invalid end_effector '{end_effector_value}'. "
+            f"Choose exactly one of {valid_end_effectors}."
+        )
+
+    include_gripper = end_effector_value == 'gripper'
+    include_probe = end_effector_value == 'probe'
+
+    # Get package directories
+    pkg_share = get_package_share_directory('agilex_piper_arm_bringup')
+
+    # Robot description - choose the xacro matching the selected end effector
+    if include_gripper:
+        robot_description_xacro = os.path.join(
+            pkg_share, 'urdf', 'agilex_piper_arm_wi_gripper.urdf.xacro'
+        )
+    elif include_probe:
+        robot_description_xacro = os.path.join(
+            pkg_share, 'urdf', 'agilex_piper_arm_wi_probe.urdf.xacro'
+        )
+    else:
+        robot_description_xacro = os.path.join(
+            pkg_share, 'urdf', 'agilex_piper_arm.urdf.xacro'
+        )
+
+    # Process XACRO file with parameters
+    robot_description_raw = xacro.process_file(
+        robot_description_xacro,
+        mappings={
+            'can_interface': can_interface_value,
+            'use_mock_hardware': use_mock_hardware_value,
+            'motion_mode': '1',  # Joint mode - ROS2 controllers handle Cartesian motion
+            'speed': speed_value
+        }
+    ).toxml()
+
+    robot_description = {'robot_description': robot_description_raw}
+
+    # Controller configurations
+    controller_config = os.path.join(
+        pkg_share, 'config',
+        'controller_manager_mock.yaml' if use_mock_hardware_value.lower() == 'true'
+        else 'controller_manager.yaml'
+    )
+
+    # Select cartesian motion controller config based on end effector (static YAMLs).
+    # Only the gripper has a dedicated config; probe and none use the bare-arm config.
+    cartesian_motion_config = os.path.join(
+        pkg_share, 'config',
+        'agilex_piper_cartesian_motion_controller_wi_gripper.yaml' if include_gripper
+        else 'agilex_piper_cartesian_motion_controller.yaml'
+    )
+
+    gripper_config = os.path.join(
+        pkg_share, 'config', 'agilex_piper_gripper_position_controller.yaml'
+    )
+
+    gpio_config = os.path.join(
+        pkg_share, 'config', 'agilex_piper_gpio_controller.yaml'
+    )
+
+    # Foxglove bridge launch file
+    foxglove_bridge_launch = os.path.join(
+        get_package_share_directory('foxglove_bridge'),
+        'launch',
+        'foxglove_bridge_launch.xml'
+    )
+
+    # Nodes
+    nodes: List[Node] = [
+        # Controller manager
+        Node(
+            package='controller_manager',
+            executable='ros2_control_node',
+            name='controller_manager',
+            output='screen',
+            parameters=[
+                robot_description,
+                controller_config,
+                cartesian_motion_config,
+                gripper_config if include_gripper else {},
+                gpio_config,
+            ],
+            remappings=[
+                ('/controller_manager/robot_description', '/robot_description'),
+            ],
+        ),
+        # Robot state publisher
+        Node(
+            package='robot_state_publisher',
+            executable='robot_state_publisher',
+            name='robot_state_publisher',
+            output='screen',
+            parameters=[robot_description],
+        ),
+        # Joint state broadcaster (always start)
+        Node(
+            package='controller_manager',
+            executable='spawner',
+            name='joint_state_broadcaster_spawner',
+            output='screen',
+            arguments=['joint_state_broadcaster', '--controller-manager', '/controller_manager'],
+        ),
+        # Cartesian motion controller spawner
+        Node(
+            package='controller_manager',
+            executable='spawner',
+            name='cartesian_motion_controller_spawner',
+            output='screen',
+            arguments=[
+                'agilex_piper_cartesian_motion_controller',
+                '--controller-manager', '/controller_manager',
+            ],
+        ),
+        # Foxglove bridge for web-based visualization
+        IncludeLaunchDescription(
+            FrontendLaunchDescriptionSource(foxglove_bridge_launch)
+        ),
+        # GPIO controller for extended arm features
+        Node(
+            package='controller_manager',
+            executable='spawner',
+            name='gpio_controller_spawner',
+            output='screen',
+            arguments=[
+                'agilex_piper_gpio_controller',
+                '--controller-manager', '/controller_manager',
+            ],
+        )
+    ]
+
+    # Add gripper controller if requested
+    if include_gripper:
+        # Add gripper controller and action adapter
+        nodes.extend([
+            Node(
+                package='controller_manager',
+                executable='spawner',
+                name='gripper_controller_spawner',
+                output='screen',
+                arguments=[
+                    'agilex_piper_gripper_position_controller',
+                    '--controller-manager', '/controller_manager',
+                ],
+            ),
+            Node(
+                package='agilex_piper_utils',
+                executable='gripper_action_adapter',
+                name='gripper_action_adapter',
+                output='screen',
+                parameters=[{
+                    'action_server_name': 'gripper_cmd',
+                    'gripper_command_topic': 'gripper_command',
+                    'position_controller_topic': '/agilex_piper_gripper_position_controller/commands',
+                    'max_gripper_width': 0.07,
+                }],
+            )
+        ])
+
+    return nodes
+
+
+def generate_launch_description() -> LaunchDescription:
+    """Generate launch description for Agilex Piper arm with Cartesian motion control."""
+    # Declare arguments
+    can_interface_arg = DeclareLaunchArgument(
+        'can_interface',
+        default_value='can2',
+        description='CAN interface for hardware communication'
+    )
+
+    use_mock_hardware_arg = DeclareLaunchArgument(
+        'use_mock_hardware',
+        default_value='false',
+        description='Use mock hardware for testing (true/false)'
+    )
+
+    end_effector_arg = DeclareLaunchArgument(
+        'end_effector',
+        default_value='gripper',
+        choices=['none', 'gripper', 'probe'],
+        description="Tool mounted on the flange: 'gripper', 'probe', or 'none'. "
+                    "Single selection, so gripper and probe are mutually exclusive."
+    )
+
+    speed_arg = DeclareLaunchArgument(
+        'speed',
+        default_value='50',
+        description='Speed percentage (1-100, default: 50)'
+    )
+
+    return LaunchDescription([
+        can_interface_arg,
+        use_mock_hardware_arg,
+        end_effector_arg,
+        speed_arg,
+        OpaqueFunction(function=launch_setup)
+    ])

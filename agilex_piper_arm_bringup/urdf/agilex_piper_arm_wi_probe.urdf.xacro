@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<robot name="agilex_piper_arm" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+    <!-- Load arguments -->
+    <xacro:arg name="can_interface" default="can0" />
+    <xacro:arg name="use_mock_hardware" default="false" />
+    <xacro:arg name="motion_mode" default="1" />
+    <xacro:arg name="speed" default="50" />
+    <xacro:arg name="prefix" default="" />
+
+    <!-- Include the arm description -->
+    <xacro:include filename="$(find agilex_piper_arm_description)/urdf/agilex_piper_arm_macro.xacro" />
+
+    <!-- Include the flange description -->
+    <xacro:include filename="$(find agilex_piper_arm_description)/urdf/flange_marco.xacro" />
+
+    <!-- Include the probe tool description -->
+    <xacro:include filename="$(find agilex_piper_arm_description)/urdf/probe_marco.xacro" />
+
+    <!-- Include ros2_control configuration -->
+    <xacro:include
+        filename="$(find agilex_piper_ros2_control)/urdf/agilex_piper_macro.ros2_control.xacro" />
+
+    <!-- World link (for fixed mounting) -->
+    <link name="world" />
+
+    <!-- Instantiate the arm -->
+    <xacro:agilex_piper_arm prefix="$(arg prefix)" parent="world">
+        <origin xyz="0 0 0" rpy="0 0 0" />
+    </xacro:agilex_piper_arm>
+
+    <!-- Instantiate the flange -->
+    <xacro:flange prefix="$(arg prefix)" parent_link="$(arg prefix)tool0">
+        <origin xyz="0 0 0" rpy="0 0 0" />
+    </xacro:flange>
+
+    <!-- Instantiate the probe tool attached to the flange link -->
+    <xacro:probe_tool prefix="$(arg prefix)" parent="$(arg prefix)flange">
+        <origin xyz="0 0 0.03" rpy="0 0 0" />
+    </xacro:probe_tool>
+
+    <!-- Add ros2_control -->
+    <xacro:agilex_piper_ros2_control
+        name="agilex_piper_arm"
+        can_interface="$(arg can_interface)"
+        use_mock_hardware="$(arg use_mock_hardware)"
+        include_gripper="false"
+        motion_mode="$(arg motion_mode)"
+        speed="$(arg speed)"
+        prefix="$(arg prefix)" />
+
+</robot>
