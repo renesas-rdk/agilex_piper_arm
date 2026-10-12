@@ -117,6 +117,18 @@ bool PiperController::is_connected() const
   return running_ && can_interface_ && can_interface_->is_running();
 }
 
+bool PiperController::wait_for_feedback(std::chrono::milliseconds timeout) const
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (feedback_received_mask_.load() != FEEDBACK_ALL) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
 ArmStatus PiperController::get_arm_status() const
 {
   std::lock_guard<std::mutex> lock(arm_status_mutex_);
@@ -521,6 +533,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_end_pose_mutex_);
           arm_end_pose_.x = data->axis1;
           arm_end_pose_.y = data->axis2;
+          feedback_received_mask_ |= FEEDBACK_END_POSE_XY;
         }
         break;
 
@@ -529,6 +542,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_end_pose_mutex_);
           arm_end_pose_.z = data->axis1;
           arm_end_pose_.rx = data->axis2;
+          feedback_received_mask_ |= FEEDBACK_END_POSE_ZRX;
         }
         break;
 
@@ -537,6 +551,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_end_pose_mutex_);
           arm_end_pose_.ry = data->axis1;
           arm_end_pose_.rz = data->axis2;
+          feedback_received_mask_ |= FEEDBACK_END_POSE_RYRZ;
         }
         break;
 
@@ -545,6 +560,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_joint_mutex_);
           arm_joint_.j1 = data->joint_1;
           arm_joint_.j2 = data->joint_2;
+          feedback_received_mask_ |= FEEDBACK_JOINT_12;
         }
         break;
 
@@ -553,6 +569,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_joint_mutex_);
           arm_joint_.j3 = data->joint_3;
           arm_joint_.j4 = data->joint_4;
+          feedback_received_mask_ |= FEEDBACK_JOINT_34;
         }
         break;
 
@@ -561,6 +578,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_joint_mutex_);
           arm_joint_.j5 = data->joint_5;
           arm_joint_.j6 = data->joint_6;
+          feedback_received_mask_ |= FEEDBACK_JOINT_56;
         }
         break;
 

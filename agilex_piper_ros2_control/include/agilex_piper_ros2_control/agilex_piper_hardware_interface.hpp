@@ -77,6 +77,9 @@ private:
   // Gripper control helper methods
   void update_gripper_positions_from_api(double api_position);
 
+  // Set the configured motion mode and send the current command values as the motion target
+  bool send_hold_position_target();
+
   // GPIO helper methods
   void initialize_gpio_interfaces();
   void update_gpio_states();
