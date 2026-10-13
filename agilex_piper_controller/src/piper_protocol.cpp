@@ -356,8 +356,8 @@ bool PiperProtocolV2::decode_arm_status(const CanFrameMsg & frame, PiperMessage 
   arm_status.teach_status = frame.data[3];
   arm_status.motion_status = frame.data[4];
   arm_status.trajectory_num = frame.data[5];
-  arm_status.err_code_comm = frame.data[6];
-  arm_status.err_code_angle = frame.data[7];
+  arm_status.err_code_angle = frame.data[6];
+  arm_status.err_code_comm = frame.data[7];
   msg.set_data(arm_status);
   return true;
 }
