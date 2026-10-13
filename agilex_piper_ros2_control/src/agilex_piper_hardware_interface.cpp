@@ -303,14 +303,7 @@ hardware_interface::CallbackReturn AgilexPiperHardwareInterface::on_activate(
     }
 
     // Initialize commands to current positions
-    std::copy(
-      hw_joint_positions_.begin(), hw_joint_positions_.end(), hw_joint_position_commands_.begin());
-    gpio_target_pose_x_command_ = gpio_pose_x_state_;
-    gpio_target_pose_y_command_ = gpio_pose_y_state_;
-    gpio_target_pose_z_command_ = gpio_pose_z_state_;
-    gpio_target_pose_rx_command_ = gpio_pose_rx_state_;
-    gpio_target_pose_ry_command_ = gpio_pose_ry_state_;
-    gpio_target_pose_rz_command_ = gpio_pose_rz_state_;
+    set_commands_to_current_position();
 
     // Initialize gripper commands to current positions
     if (include_gripper_) {
@@ -598,6 +591,18 @@ uint16_t AgilexPiperHardwareInterface::nm_to_hw_gripper_effort_units(double nm) 
   return static_cast<uint16_t>(std::clamp(nm / HW_TO_NM_FACTOR, 0.0, 5000.0));
 }
 
+void AgilexPiperHardwareInterface::set_commands_to_current_position()
+{
+  std::copy(
+    hw_joint_positions_.begin(), hw_joint_positions_.end(), hw_joint_position_commands_.begin());
+  gpio_target_pose_x_command_ = gpio_pose_x_state_;
+  gpio_target_pose_y_command_ = gpio_pose_y_state_;
+  gpio_target_pose_z_command_ = gpio_pose_z_state_;
+  gpio_target_pose_rx_command_ = gpio_pose_rx_state_;
+  gpio_target_pose_ry_command_ = gpio_pose_ry_state_;
+  gpio_target_pose_rz_command_ = gpio_pose_rz_state_;
+}
+
 bool AgilexPiperHardwareInterface::send_hold_position_target()
 {
   if (!piper_controller_->set_mode(
@@ -732,9 +737,14 @@ void AgilexPiperHardwareInterface::apply_gpio_commands()
     bool enable_arm = gpio_arm_enable_command_ > 0.5;
     try {
       if (enable_arm) {
+        // While the motors are disabled, the arm can drop away from the last commanded target.
+        // Replace the commands and the firmware target with the current position before
+        // enabling, so that enabling does not move the arm.
+        set_commands_to_current_position();
+        send_hold_position_target();
         if (piper_controller_->enable_arm()) {
           gpio_arm_enable_state_ = 1.0;
-          piper_controller_->set_mode(0x01, static_cast<uint8_t>(motion_mode_), static_cast<uint8_t>(speed_));
+          send_hold_position_target();
           RCLCPP_INFO(
             rclcpp::get_logger("AgilexPiperHardwareInterface"), "Arm enabled via GPIO command");
         }
@@ -758,10 +768,23 @@ void AgilexPiperHardwareInterface::apply_gpio_commands()
     std::abs(gpio_motion_mode_command_ - gpio_motion_mode_state_) > 0.5 ||
     std::abs(gpio_speed_command_ - gpio_speed_state_) > 0.5) {
     try {
+      const bool mode_changed = std::abs(gpio_motion_mode_command_ - gpio_motion_mode_state_) > 0.5;
       motion_mode_ = static_cast<int>(gpio_motion_mode_command_);
       speed_ = static_cast<int>(std::clamp(gpio_speed_command_, 1.0, 100.0));
 
-      if (piper_controller_->set_mode(0x01, static_cast<uint8_t>(motion_mode_), static_cast<uint8_t>(speed_))) {
+      // The target of the new motion mode was last set while the other mode was active and does
+      // not match the current position. Hold the current position when the mode changes. A speed
+      // change alone keeps the target, so that a motion in progress continues.
+      bool mode_applied = false;
+      if (mode_changed) {
+        set_commands_to_current_position();
+        mode_applied = send_hold_position_target();
+      } else {
+        mode_applied = piper_controller_->set_mode(
+          0x01, static_cast<uint8_t>(motion_mode_), static_cast<uint8_t>(speed_));
+      }
+
+      if (mode_applied) {
         gpio_motion_mode_state_ = gpio_motion_mode_command_;
         gpio_speed_state_ = gpio_speed_command_;
         RCLCPP_INFO(
