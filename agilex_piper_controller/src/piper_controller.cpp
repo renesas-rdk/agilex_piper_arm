@@ -117,6 +117,18 @@ bool PiperController::is_connected() const
   return running_ && can_interface_ && can_interface_->is_running();
 }
 
+bool PiperController::wait_for_feedback(std::chrono::milliseconds timeout) const
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (feedback_received_mask_.load() != FEEDBACK_ALL) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
 ArmStatus PiperController::get_arm_status() const
 {
   std::lock_guard<std::mutex> lock(arm_status_mutex_);
@@ -147,12 +159,49 @@ bool PiperController::enable_arm()
     return false;
   }
 
+  const uint8_t JOINT_ENABLED_BIT = 0x40;  // bit[6]: Drive enable status (1: Enabled, 0: Disabled)
+  const uint8_t JOINT_COMMUNICATION_ERR = 0x05;  // arm_status: joint communication error
+
+  const auto wait_until = [](const auto & condition, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!condition() && (std::chrono::steady_clock::now() < deadline)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+
+  // The caller sends a mode control command with CAN instruction control (0x01) and a hold
+  // target before enabling. Give the firmware time to leave another mode, such as the teaching
+  // mode, on that command, because the reset below powers off the motors and the arm drops.
+  const auto in_can_or_standby = [this]() {
+    const uint8_t mode = get_arm_status().ctrl_mode;
+    return (mode == 0x01) || (mode == 0x00);
+  };
+  wait_until(in_can_or_standby, std::chrono::milliseconds(500));
+
   // Reset if current control mode is not 0x01 (CAN instruction control)
-  if ((arm_status_.ctrl_mode != 0x01) && (arm_status_.ctrl_mode != 0x00)) {
+  const uint8_t ctrl_mode = get_arm_status().ctrl_mode;
+  const bool reset = !in_can_or_standby();
+  if (reset) {
+    std::cerr << "Arm is in control mode " << static_cast<int>(ctrl_mode)
+              << ", resetting it. The arm drops while the motors are powered off." << std::endl;
     motion_control_1(1);
     motion_control_1(2);
     motion_control_2(0, 0, 0, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // The reset powers off the joint drivers and they restart. The arm reports a joint
+    // communication error while they restart, and the drivers then report disabled. Wait for
+    // both, otherwise the enable check below passes on the drive status from before the reset.
+    const auto timeout = std::chrono::milliseconds(1000);
+    wait_until([&]() { return get_arm_status().arm_status == JOINT_COMMUNICATION_ERR; }, timeout);
+    wait_until([&]() { return get_arm_status().arm_status != JOINT_COMMUNICATION_ERR; }, timeout);
+    wait_until([&]() {
+      for (uint8_t joint = 1; joint <= 6; ++joint) {
+        if ((get_motor_info(joint).drive_status & JOINT_ENABLED_BIT) != 0) {
+          return false;
+        }
+      }
+      return true;
+    }, timeout);
   }
 
   // Create a message to enable all joints
@@ -166,8 +215,8 @@ bool PiperController::enable_arm()
   }
 
   // Check if all joints are enabled and try to enable them if not
-  const uint8_t JOINT_ENABLED_BIT = 0x40;  // bit[6]: Drive enable status (1: Enabled, 0: Disabled)
-  const int MAX_ATTEMPTS = 20;
+  // After a reset, keep retrying for up to 2 s in case a joint driver is slow to restart.
+  const int MAX_ATTEMPTS = reset ? 200 : 20;
   const int ATTEMPT_INTERVAL_MS = 10;
 
   // Make first attempt to enable
@@ -521,6 +570,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_end_pose_mutex_);
           arm_end_pose_.x = data->axis1;
           arm_end_pose_.y = data->axis2;
+          feedback_received_mask_ |= FEEDBACK_END_POSE_XY;
         }
         break;
 
@@ -529,6 +579,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_end_pose_mutex_);
           arm_end_pose_.z = data->axis1;
           arm_end_pose_.rx = data->axis2;
+          feedback_received_mask_ |= FEEDBACK_END_POSE_ZRX;
         }
         break;
 
@@ -537,6 +588,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_end_pose_mutex_);
           arm_end_pose_.ry = data->axis1;
           arm_end_pose_.rz = data->axis2;
+          feedback_received_mask_ |= FEEDBACK_END_POSE_RYRZ;
         }
         break;
 
@@ -545,6 +597,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_joint_mutex_);
           arm_joint_.j1 = data->joint_1;
           arm_joint_.j2 = data->joint_2;
+          feedback_received_mask_ |= FEEDBACK_JOINT_12;
         }
         break;
 
@@ -553,6 +606,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_joint_mutex_);
           arm_joint_.j3 = data->joint_3;
           arm_joint_.j4 = data->joint_4;
+          feedback_received_mask_ |= FEEDBACK_JOINT_34;
         }
         break;
 
@@ -561,6 +615,7 @@ void PiperController::parse_can_frame(CanFrameMsg & frame)
           std::lock_guard<std::mutex> lock(arm_joint_mutex_);
           arm_joint_.j5 = data->joint_5;
           arm_joint_.j6 = data->joint_6;
+          feedback_received_mask_ |= FEEDBACK_JOINT_56;
         }
         break;
 

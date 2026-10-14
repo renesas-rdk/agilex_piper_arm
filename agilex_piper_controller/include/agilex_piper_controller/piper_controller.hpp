@@ -18,6 +18,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,6 +82,16 @@ public:
    * Returns true if connected, false otherwise
    */
   bool is_connected() const;
+
+  /**
+   * Wait until joint and end pose feedback frames have been received
+   *
+   * Parameters:
+   *   timeout - Maximum time to wait
+   *
+   * Returns true if all joint and end pose feedback frames were received, false on timeout
+   */
+  bool wait_for_feedback(std::chrono::milliseconds timeout) const;
 
   /**
    * Get arm status
@@ -345,6 +356,16 @@ private:
   std::atomic<bool> running_;       // Whether the controller is running
   std::thread read_can_thread_;     // Thread for reading CAN frames
   std::thread can_monitor_thread_;  // Thread for monitoring CAN connection
+
+  // Bit set for each joint and end pose feedback frame received (see FEEDBACK_* constants)
+  std::atomic<uint8_t> feedback_received_mask_{0};
+  static constexpr uint8_t FEEDBACK_JOINT_12 = 0x01;
+  static constexpr uint8_t FEEDBACK_JOINT_34 = 0x02;
+  static constexpr uint8_t FEEDBACK_JOINT_56 = 0x04;
+  static constexpr uint8_t FEEDBACK_END_POSE_XY = 0x08;
+  static constexpr uint8_t FEEDBACK_END_POSE_ZRX = 0x10;
+  static constexpr uint8_t FEEDBACK_END_POSE_RYRZ = 0x20;
+  static constexpr uint8_t FEEDBACK_ALL = 0x3F;
 
   mutable std::mutex arm_status_mutex_;    // Mutex for arm status
   mutable std::mutex arm_end_pose_mutex_;  // Mutex for arm end pose
